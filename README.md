@@ -121,6 +121,15 @@ python3 .opencode/scripts/add_model.py --provider myserver --list-models
 In Xcode, the New Conversation agent pop-up now lists every registration;
 picking one selects that agent's model.
 
+<img width="1500" height="1201" alt="CleanShot 2026-12-05 at 16 11 16" src="https://github.com/user-attachments/assets/89bc16ec-7fa2-4ca4-9235-c3ae34840a35" />
+
+<img width="688" height="446" alt="CleanShot 2026-12-05 at 16 12 32" src="https://github.com/user-attachments/assets/8c6622b6-8d72-498e-b633-12441fd144dc" />
+
+<img width="995" height="370" alt="CleanShot 2026-12-05 at 16 08 22" src="https://github.com/user-attachments/assets/6c39917a-34bc-4e6b-9f5c-906238e04813" />
+
+
+
+
 ## Use at your own risk
 
 - Xcode's external agent store is an **internal, undocumented** location;

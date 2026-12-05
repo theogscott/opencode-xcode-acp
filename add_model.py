@@ -105,6 +105,97 @@ def resolve_base_url(config: dict, provider: str, explicit: str) -> str:
     return explicit
 
 
+def lmstudio_models(base_url: str, key):
+    """Best-effort fetch of LM Studio's private model API, which reports every
+    quant variant (full modelIDs) plus context and capabilities. Returns the
+    models list, or None on non-LM-Studio servers / any failure."""
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    url = root + "/api/v1/models"
+    req = urllib.request.Request(url)
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    models = data.get("models") if isinstance(data, dict) else None
+    return models if isinstance(models, list) else None
+
+
+def print_enriched(rows, lm_models) -> bool:
+    """Print one block per model listing its full quant-variant modelIDs.
+    Standard rows match LM entries by key, or by base key when the row is a
+    suffixed variant id (e.g. 'qwen/x@8bit' -> 'qwen/x'). Returns False if
+    not every standard row matched, so the caller falls back to the plain
+    table."""
+    by_key = {}
+    for m in lm_models:
+        if isinstance(m, dict) and m.get("key"):
+            by_key[str(m["key"])] = m
+    covered = set()
+    for mid, _, _ in rows:
+        m = by_key.get(mid) or by_key.get(mid.split("@")[0])
+        if m is None:
+            return False
+        covered.add(m["key"])
+    print("(* = selected variant — each variant line is a full modelID for --modelID)")
+    for key in sorted(covered):
+        m = by_key[key]
+        name = display_label(m)
+        extra = []
+        if m.get("max_context_length") is not None:
+            extra.append(f"ctx={m['max_context_length']}")
+        caps = m.get("capabilities") or {}
+        if caps.get("trained_for_tool_use"):
+            extra.append("tools")
+        if caps.get("vision"):
+            extra.append("vision")
+        head = f"{name or m['key']}  ({m['key']})"
+        if extra:
+            head += "   " + "  ".join(extra)
+        print(head)
+        variants = [str(v) for v in (m.get("variants") or [])]
+        sel = m.get("selected_variant")
+        if not variants:
+            variants = [str(sel)] if sel else [str(m["key"])]
+        for v in variants:
+            print(f"  {v}{'  *' if v == sel else ''}")
+    return True
+
+
+def display_label(m) -> str:
+    """'Display name + params' for a private-API model entry, de-duplicated."""
+    name = str(m.get("display_name") or "")
+    ps = str(m.get("params_string") or "")
+    if ps and ps not in name:
+        name = f"{name} {ps}".strip()
+    return name
+
+
+def model_info(base_url: str, key, model_id: str):
+    """Best-effort lookup of one model via the LM Studio private API.
+    Returns (name, max_context): a display name (with the quant suffix when
+    the model has several variants) and the reported context length, or
+    (None, None) when the server doesn't offer the info."""
+    models = lmstudio_models(base_url, key)
+    if not models:
+        return None, None
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        variants = [str(v) for v in (m.get("variants") or [])]
+        if model_id not in variants and model_id != m.get("key"):
+            continue
+        name = display_label(m)
+        if len(variants) > 1 and "@" in model_id:
+            name = f"{name} ({model_id.split('@')[-1]})"
+        return (name or None), m.get("max_context_length")
+    return None, None
+
+
 def list_models(base_url: str, key, provider: str) -> None:
     url = base_url.rstrip("/") + "/models"
     req = urllib.request.Request(url)
@@ -132,6 +223,9 @@ def list_models(base_url: str, key, provider: str) -> None:
     rows.sort()
     if not rows:
         print(f"(no models reported by {url})")
+        return
+    lm = lmstudio_models(base_url, key)
+    if lm and print_enriched(rows, lm):
         return
     w = max(len(r[0]) for r in rows)
     print(f"{'modelID':<{w}}  max_context  name")
@@ -271,14 +365,17 @@ def main() -> None:
                          "not needed for --list-models")
     ap.add_argument("--key", metavar="KEY",
                     help="config key for the model (default: last segment of --modelID)")
-    ap.add_argument("--name", metavar="NAME", help="display name (default: the key)")
+    ap.add_argument("--name", metavar="NAME",
+                    help="display name (default: the model's name from the server, else the key)")
     ap.add_argument("--context", type=int, metavar="N",
                     help="context limit; omit to use what the model reports")
     ap.add_argument("--output", type=int, metavar="N",
                     help="output limit; omit to use what the model reports")
     ap.add_argument("--tools", action="store_true", help="mark the model as tool-capable")
     ap.add_argument("--vision", action="store_true", help="mark the model as vision-capable")
-    ap.add_argument("--agent", metavar="ID", help="also create/update an agent pinned to this model")
+    ap.add_argument("--agent", metavar="ID",
+                    help="also create/update an agent pinned to this model "
+                         "(with --sync, defaults to the model key)")
     ap.add_argument("--agent-desc", metavar="TEXT", help="agent description (default: the model name)")
     ap.add_argument("--agent-mode", default="all", metavar="MODE",
                     help="agent mode (default: %(default)s)")
@@ -289,13 +386,15 @@ def main() -> None:
                     help=f"LM Studio auth key value: used for --list-models and forwarded to "
                          f"sync on --sync (never written into the config)")
     ap.add_argument("--list-models", action="store_true",
-                    help="list models the provider's server offers, then exit")
+                    help="list models the provider's server offers (LM Studio: with full "
+                         "quant variants), then exit")
     ap.add_argument("--dry-run", action="store_true", help="print a diff of the config, write nothing")
     ap.add_argument("--no-backup", action="store_true", help="skip the timestamped backup")
     ap.add_argument("--force", action="store_true",
                     help="allow overriding a built-in provider ID or an existing provider's settings")
     ap.add_argument("--sync", action="store_true",
-                    help="after applying, run sync_xcode_agents.py to register agents in Xcode")
+                    help="run sync_xcode_agents.py to register agents in Xcode "
+                         "(also when the config is unchanged; --dry-run applies to it too)")
     ap.add_argument("--acp-dir", default=None, metavar="PATH",
                     help="ACP registration directory, forwarded to sync_xcode_agents.py "
                          "(default: its own; mainly for testing against a scratch store)")
@@ -354,13 +453,25 @@ def main() -> None:
     if not isinstance(provider, dict):
         die(f"provider '{args.provider}' in the config is malformed (not an object)")
 
+    # --- server-reported defaults (best-effort; silent fallback) ---
+    info_name, info_context = None, None
+    if args.name is None or args.context is None:
+        base = resolve_base_url(config, args.provider, args.base_url)
+        prov_env = provider.get("env")
+        lookup_key = args.auth_key or os.environ.get(KEY_NAME)
+        if not lookup_key and prov_env:
+            lookup_key = os.environ.get(prov_env[0])
+        info_name, info_context = model_info(base, lookup_key, args.model_id)
+
     # --- model ---
     model_key = args.key or args.model_id.split("/")[-1]
-    model_name = args.name or model_key
+    model_name = args.name or info_name or model_key
     entry = {"name": model_name, "modelID": args.model_id}
     limit = {}
     if args.context is not None:
         limit["context"] = args.context
+    elif info_context is not None:
+        limit["context"] = info_context
     if args.output is not None:
         limit["output"] = args.output
     if limit:
@@ -378,9 +489,15 @@ def main() -> None:
     models[model_key] = entry
 
     # --- agent ---
-    if args.agent:
+    agent_id = args.agent
+    if not agent_id and args.sync:
+        agent_id = model_key
+        if agent_id not in (config.get("agents") or {}):
+            print(f"note: --sync without --agent — creating agent '{agent_id}' "
+                  f"(pass --agent to choose a different ID)")
+    if agent_id:
         agents = config.setdefault("agents", {})
-        agent = agents.get(args.agent)
+        agent = agents.get(agent_id)
         agent = dict(agent) if isinstance(agent, dict) else {}
         agent["mode"] = args.agent_mode
         agent["model"] = f"{args.provider}/{model_key}"
@@ -390,7 +507,7 @@ def main() -> None:
             agent["description"] = model_name
         if args.agent_system:
             agent["system"] = args.agent_system
-        agents[args.agent] = agent
+        agents[agent_id] = agent
 
     # --- default agent ---
     if args.default_agent:
@@ -403,43 +520,46 @@ def main() -> None:
 
     # --- report / apply ---
     if config == original:
-        print("No changes.")
-        return
-    new_text = render_json(config, raw, original, 1) + "\n"
-
-    if args.dry_run:
-        diff = difflib.unified_diff(
-            raw.splitlines(), new_text.splitlines(),
-            fromfile=str(config_path), tofile=str(config_path) + " (new)", lineterm="")
-        lines = list(diff)
-        if not lines:
+        if not args.sync:
             print("No changes.")
             return
-        print("\n".join(lines))
-        print("(dry run — no changes written)")
-        return
+        print("No config changes.")
+    else:
+        new_text = render_json(config, raw, original, 1) + "\n"
+        if args.dry_run:
+            diff = difflib.unified_diff(
+                raw.splitlines(), new_text.splitlines(),
+                fromfile=str(config_path), tofile=str(config_path) + " (new)", lineterm="")
+            lines = list(diff)
+            if not lines:
+                print("No changes.")
+            else:
+                print("\n".join(lines))
+                print("(dry run — no changes written)")
+            if not args.sync:
+                return
+        else:
+            if not args.no_backup:
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                backup = config_path.with_name(config_path.name + f".bak-{stamp}")
+                backup.write_text(raw)
+                print(f"backup: {backup}")
 
-    if not args.no_backup:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        backup = config_path.with_name(config_path.name + f".bak-{stamp}")
-        backup.write_text(raw)
-        print(f"backup: {backup}")
-
-    mode = stat.S_IMODE(os.stat(config_path).st_mode)
-    fd, tmp = tempfile.mkstemp(dir=str(config_path.parent),
-                               prefix=config_path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(new_text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, config_path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    print(f"updated: {config_path}")
+            mode = stat.S_IMODE(os.stat(config_path).st_mode)
+            fd, tmp = tempfile.mkstemp(dir=str(config_path.parent),
+                                       prefix=config_path.name + ".", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(new_text)
+                os.chmod(tmp, mode)
+                os.replace(tmp, config_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            print(f"updated: {config_path}")
 
     if args.sync:
         if not SYNC_SCRIPT.is_file():
@@ -449,6 +569,8 @@ def main() -> None:
             cmd += ["--" + KEY_NAME, args.auth_key]
         if args.acp_dir:
             cmd += ["--acp-dir", args.acp_dir]
+        if args.dry_run:
+            cmd += ["--dry-run"]
         print(f"\nrunning: {' '.join(cmd)}")
         rc = subprocess.run(cmd).returncode
         if rc == 0:
