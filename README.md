@@ -82,17 +82,27 @@ optionally creating the provider and/or an agent pinned to it:
   @opencode/ai/providers/openai-compatible`): LM Studio, vLLM, or any server
   exposing `/v1`. `--baseURL` defaults to `http://127.0.0.1:1234/v1`;
   `--env ""` creates a keyless provider.
-- Built-in provider IDs (e.g. `lmstudio`) are protected without `--force`.
+- Built-in provider IDs (e.g. `lmstudio`) are protected without `--force` —
+  but `--create-provider` on an absent built-in creates a **models-only
+  extension block** (no `package`/`baseURL`/`env`), keeping the built-in's
+  auth and settings; `--force` is for deliberately overriding/shadowing one.
 - `--sync` runs `sync_xcode_agents.py` afterwards (forwarding the key and
   `--acp-dir`), so *add model + create agent + register in Xcode* is one
   command.
+- `--make-default` makes the model added/updated by the command the root
+  `model` — the default when no agent is selected (no `OPENCODE_AGENT`);
+  `--default-to KEY` switches the default to an existing model key. Both
+  leave the `{env:OPENCODE_AGENT}` mechanism intact.
+- `--list-models` (LM Studio) lists every quant variant as a full modelID
+  with `[mlx]`/`[gguf]` format tags — per variant for mixed-format models.
 
 ## Requirements
 
 - macOS with Xcode 26 (external agent / ACP support)
 - [OpenCode](https://opencode.ai) installed
 - Python 3.9+ (standard library only)
-- A project with `.opencode/opencode.json`
+- A project with `.opencode/opencode.json` (the scripts offer to create a
+  default one if it's missing)
 - For remote models: LM Studio or any OpenAI-compatible server
 
 ## Quick start

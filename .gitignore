@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# macOS
+.DS_Store
+
+# Local session/conversation exports — contain plaintext API keys, never commit
+opencode-gui-conversation

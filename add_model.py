@@ -7,8 +7,10 @@ sets the default agent, and registers everything in Xcode's external-agent
 store by invoking sync_xcode_agents.py.
 
 Companion to sync_xcode_agents.py (same directory, same conventions:
-config path defaults to .opencode/opencode.json next to the script,
-2-space-indent JSON, timestamped backups, dry-run before apply).
+config discovery — --config, then ./.opencode/opencode.json, then
+<script dir>/../opencode.json, with an interactive offer to create a
+default if none is found; 2-space-indent JSON, timestamped backups,
+dry-run before apply).
 
 The LM Studio auth key (--LMSTUDIO_AUTH_KEY) is NEVER written into the
 config: provider "env" fields only name the variable. The key value is
@@ -48,6 +50,9 @@ Usage (from the project root)
     # see what a server offers (pick a modelID)
     python3 .opencode/scripts/add_model.py --provider myserver --list-models
 
+    # switch the default model to an existing config key (standalone)
+    python3 .opencode/scripts/add_model.py --provider lmstudio --default-to flint8
+
     python3 .opencode/scripts/add_model.py --help
 """
 
@@ -72,6 +77,16 @@ KEY_NAME = "LMSTUDIO_AUTH_KEY"
 BUILTIN_PROVIDER_IDS = {"lmstudio"}
 SYNC_SCRIPT = Path(__file__).resolve().parent / "sync_xcode_agents.py"
 
+# Minimal bootstrap config offered when no opencode.json is found (project
+# config location per https://opencode.ai/docs/config/). The default_agent
+# placeholder is what makes OPENCODE_AGENT registrations select the session's
+# agent — without it, registrations launch but fall back to the built-in agent.
+DEFAULT_CONFIG_TEMPLATE = """{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "{env:OPENCODE_AGENT}"
+}
+"""
+
 
 def warn(msg: str) -> None:
     print(f"  ! {msg}", file=sys.stderr)
@@ -82,8 +97,54 @@ def die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-def default_config_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "opencode.json"
+def resolve_config_path(cli_path, dry_run: bool = False) -> Path:
+    """Find the config to use, first hit wins:
+      1. --config PATH (explicit)
+      2. ./.opencode/opencode.json (the project you are running in)
+      3. <script dir>/../opencode.json (the .opencode/scripts/ layout)
+    If none exists, offer to create a default in the current project
+    (interactive sessions only; --dry-run and non-TTY die with instructions)."""
+    if cli_path:
+        p = Path(cli_path).expanduser().resolve()
+        if not p.is_file():
+            die(f"config not found: {p}")
+        return p
+    candidates = [
+        Path.cwd() / ".opencode" / "opencode.json",
+        Path(__file__).resolve().parent.parent / "opencode.json",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p.resolve()
+    looked = "config not found (looked in):\n" + "\n".join(f"  - {p}" for p in candidates)
+    target = candidates[0]
+    howto = ("create it (or pass --config PATH), e.g.:\n"
+             + DEFAULT_CONFIG_TEMPLATE.rstrip())
+    if dry_run:
+        die(f"{looked}\n--dry-run writes nothing; {howto}")
+    if not sys.stdin.isatty():
+        die(f"{looked}\nnon-interactive session; {howto}")
+    print(looked)
+    try:
+        answer = input(f"Create {target} with this default config? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        die(f"no config; {howto}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(DEFAULT_CONFIG_TEMPLATE)
+    print(f"created: {target}")
+    me = Path(__file__).resolve()
+    print(
+        "\nNext steps (from this project):\n"
+        "  1. list what the server offers (to pick a modelID):\n"
+        f"       python3 {me} --provider myserver --baseURL http://server.com:1234/v1 --list-models\n"
+        "  2. create the provider + model + agent:\n"
+        f"       python3 {me} --provider myserver --create-provider --baseURL http://server.com:1234/v1 \\\n"
+        '           --modelID "meta/llama-40b" --name "Llama 40B (myserver)" --agent myserver'
+    )
+    return target.resolve()
 
 
 def load_config(config_path: Path):
@@ -125,27 +186,66 @@ def lmstudio_models(base_url: str, key):
     return models if isinstance(models, list) else None
 
 
+def infer_format(variant_id: str):
+    """Best-effort GGUF/MLX classification from a variant's quant suffix.
+    LM Studio naming: llama.cpp quant names (q4_k_m, q8_0, iq3_m) are GGUF;
+    bit-depth / float formats (4bit, 6bit, mxfp4, nvfp4) are MLX. Returns
+    'gguf', 'mlx', or None when the suffix matches no known pattern. The API
+    reports format per model only (mirroring the selected variant), so
+    mixed-format models must be classified per variant this way."""
+    if "@" not in variant_id:
+        return None
+    suffix = variant_id.rsplit("@", 1)[-1].lower()
+    if not suffix:
+        return None
+    if re.match(r"^i?q\d", suffix):
+        return "gguf"
+    if (re.match(r"^\d+bit$", suffix) or re.match(r"^(mx)?fp\d+$", suffix)
+            or re.match(r"^nvfp\d+$", suffix)):
+        return "mlx"
+    return None
+
+
 def print_enriched(rows, lm_models) -> bool:
     """Print one block per model listing its full quant-variant modelIDs.
     Standard rows match LM entries by key, or by base key when the row is a
-    suffixed variant id (e.g. 'qwen/x@8bit' -> 'qwen/x'). Returns False if
-    not every standard row matched, so the caller falls back to the plain
-    table."""
+    suffixed variant id (e.g. 'qwen/x@8bit' -> 'qwen/x'). Returns False only
+    when NO row matched, so the caller falls back to the plain table; rows the
+    private API doesn't cover (e.g. LM Studio draft models, which have no
+    variant entry) are printed afterwards as plain leftovers."""
     by_key = {}
     for m in lm_models:
         if isinstance(m, dict) and m.get("key"):
             by_key[str(m["key"])] = m
     covered = set()
-    for mid, _, _ in rows:
+    leftovers = []
+    for row in rows:
+        mid = row[0]
         m = by_key.get(mid) or by_key.get(mid.split("@")[0])
         if m is None:
-            return False
-        covered.add(m["key"])
+            leftovers.append(row)
+        else:
+            covered.add(m["key"])
+    if not covered:
+        return False
     print("(* = selected variant — each variant line is a full modelID for --modelID)")
     for key in sorted(covered):
         m = by_key[key]
         name = display_label(m)
+        variants = [str(v) for v in (m.get("variants") or [])]
+        sel = m.get("selected_variant")
+        if not variants:
+            variants = [str(sel)] if sel else [str(m["key"])]
+        # The API's format mirrors the selected variant; when the variants
+        # span formats (inferred from quant suffixes), tag the variant lines
+        # instead of the header to avoid mislabeling the model.
+        inferred = {infer_format(v) for v in variants}
+        inferred.discard(None)
+        mixed = len(inferred) > 1
         extra = []
+        fmt = m.get("format")
+        if not mixed and isinstance(fmt, str) and fmt:
+            extra.append(f"[{fmt}]")
         if m.get("max_context_length") is not None:
             extra.append(f"ctx={m['max_context_length']}")
         caps = m.get("capabilities") or {}
@@ -157,12 +257,19 @@ def print_enriched(rows, lm_models) -> bool:
         if extra:
             head += "   " + "  ".join(extra)
         print(head)
-        variants = [str(v) for v in (m.get("variants") or [])]
-        sel = m.get("selected_variant")
-        if not variants:
-            variants = [str(sel)] if sel else [str(m["key"])]
         for v in variants:
-            print(f"  {v}{'  *' if v == sel else ''}")
+            tag = ""
+            if mixed:
+                vfmt = infer_format(v)
+                if vfmt:
+                    tag = f"  [{vfmt}]"
+            print(f"  {v}{'  *' if v == sel else ''}{tag}")
+    if leftovers:
+        w = max(len(r[0]) for r in leftovers)
+        print(f"\n(no variant info from the LM Studio API for {len(leftovers)} model(s))")
+        print(f"{'modelID':<{w}}  max_context  name")
+        for mid, mc, name in leftovers:
+            print(f"{mid:<{w}}  {str(mc) if mc is not None else '?':<12}  {name}")
     return True
 
 
@@ -342,8 +449,9 @@ def main() -> None:
                "      --context 32768 --output 8192 --agent myserver --LMSTUDIO_AUTH_KEY <key> --sync\n"
                "  python3 .opencode/scripts/add_model.py --provider myserver --list-models\n",
     )
-    ap.add_argument("--config", default=str(default_config_path()), metavar="PATH",
-                    help="config file to edit (default: <project>/.opencode/opencode.json)")
+    ap.add_argument("--config", default=None, metavar="PATH",
+                    help="config file to edit (default: ./.opencode/opencode.json, then "
+                         "<script dir>/../opencode.json; offers to create a default if missing)")
     ap.add_argument("--provider", metavar="ID", required=True,
                     help="provider ID the model is added under (e.g. lmstudio, or a custom provider ID)")
     ap.add_argument("--create-provider", nargs="?", const="", default=None, metavar="ID",
@@ -362,7 +470,7 @@ def main() -> None:
     ap.add_argument("--modelID", dest="model_id", default=None, metavar="MODELID",
                     help="model identifier sent to the provider "
                          "(e.g. qwen/qwen3.8-27b@8bit, qwen/qwen3.5-9b); "
-                         "not needed for --list-models")
+                         "not needed for --list-models or --default-to")
     ap.add_argument("--key", metavar="KEY",
                     help="config key for the model (default: last segment of --modelID)")
     ap.add_argument("--name", metavar="NAME",
@@ -382,6 +490,12 @@ def main() -> None:
     ap.add_argument("--agent-system", metavar="TEXT", help="agent system prompt")
     ap.add_argument("--default-agent", metavar="ID",
                     help="set the root default_agent to this agent")
+    ap.add_argument("--make-default", action="store_true",
+                    help="make the model added/updated by this command the root default "
+                         'model (sets "model": "<provider>/<key>")')
+    ap.add_argument("--default-to", metavar="KEY", default=None,
+                    help="standalone: set the root default model to an existing config "
+                         'key (sets "model": "<provider>/KEY"); --modelID not needed')
     ap.add_argument("--" + KEY_NAME, dest="auth_key", metavar="KEY", default=None,
                     help=f"LM Studio auth key value: used for --list-models and forwarded to "
                          f"sync on --sync (never written into the config)")
@@ -400,6 +514,12 @@ def main() -> None:
                          "(default: its own; mainly for testing against a scratch store)")
     args = ap.parse_args()
 
+    if args.make_default and args.default_to:
+        die("--make-default and --default-to are mutually exclusive")
+    if args.default_to and (args.agent or args.default_agent):
+        die("--default-to is a standalone default switch; it cannot be combined "
+            "with --agent or --default-agent")
+
     # Resolve the create-provider ID.
     create_id = None
     if args.create_provider is not None:
@@ -407,9 +527,7 @@ def main() -> None:
         if args.provider != create_id:
             die(f"--provider ({args.provider}) and --create-provider ({create_id}) disagree")
 
-    config_path = Path(args.config).expanduser().resolve()
-    if not config_path.is_file():
-        die(f"config not found: {config_path}")
+    config_path = resolve_config_path(args.config, dry_run=args.dry_run)
     raw, config = load_config(config_path)
     original = deepcopy(config)
 
@@ -425,98 +543,127 @@ def main() -> None:
         list_models(base, key, args.provider)
         return
 
-    if not args.model_id:
-        die("--modelID is required (unless --list-models)")
+    if not args.model_id and not args.default_to:
+        die("--modelID is required (unless --list-models or --default-to)")
 
     # --- provider ---
     providers = config.setdefault("providers", {})
     provider = providers.get(args.provider)
     if create_id:
-        if args.provider in BUILTIN_PROVIDER_IDS and not args.force:
+        builtin = args.provider in BUILTIN_PROVIDER_IDS
+        if builtin and not args.force and provider is None:
+            # Built-in id absent from the config: create a minimal models-only
+            # extension block. OpenCode merges config models into the built-in
+            # provider, keeping its auth store and model discovery — no
+            # package/baseURL/env is written, and those flags don't apply.
+            provider = {"models": {}}
+            providers[args.provider] = provider
+            print(f"note: '{args.provider}' is a built-in provider — added a "
+                  f"models-only block (built-in settings/auth kept; "
+                  f"package/baseURL/env flags ignored)")
+        elif builtin and not args.force:
             die(f"'{args.provider}' is a built-in provider ID; pass --force to override its settings")
-        if provider is not None and not args.force:
+        elif provider is not None and not args.force:
             die(f"provider '{args.provider}' already exists; pass --force to update its provider-level settings")
-        if args.env:
-            require_key(args.auth_key, args.env, None, f"creating provider '{args.provider}'")
-        if not isinstance(provider, dict):
-            provider = {}
-        if args.provider_name:
-            provider["name"] = args.provider_name
-        provider["package"] = args.package
-        provider.setdefault("settings", {})["baseURL"] = args.base_url
-        if args.env:
-            provider["env"] = [args.env]
-        providers[args.provider] = provider
+        else:
+            if args.env:
+                require_key(args.auth_key, args.env, None, f"creating provider '{args.provider}'")
+            if not isinstance(provider, dict):
+                provider = {}
+            if args.provider_name:
+                provider["name"] = args.provider_name
+            provider["package"] = args.package
+            provider.setdefault("settings", {})["baseURL"] = args.base_url
+            if args.env:
+                provider["env"] = [args.env]
+            providers[args.provider] = provider
     if provider is None:
         die(f"provider '{args.provider}' does not exist in {config_path}; "
             f"pass --create-provider to create it")
     if not isinstance(provider, dict):
         die(f"provider '{args.provider}' in the config is malformed (not an object)")
 
-    # --- server-reported defaults (best-effort; silent fallback) ---
-    info_name, info_context = None, None
-    if args.name is None or args.context is None:
-        base = resolve_base_url(config, args.provider, args.base_url)
-        prov_env = provider.get("env")
-        lookup_key = args.auth_key or os.environ.get(KEY_NAME)
-        if not lookup_key and prov_env:
-            lookup_key = os.environ.get(prov_env[0])
-        info_name, info_context = model_info(base, lookup_key, args.model_id)
+    default_set = None
+    if args.default_to:
+        # Standalone pure default switch: point the root "model" at an existing
+        # config key. The models block and the agent sections are not touched.
+        existing = provider.get("models")
+        existing = existing if isinstance(existing, dict) else {}
+        if args.default_to not in existing:
+            avail = ", ".join(sorted(existing)) or "(none)"
+            die(f"no model '{args.default_to}' under provider '{args.provider}' "
+                f"in {config_path}; available keys: {avail}")
+        config["model"] = f"{args.provider}/{args.default_to}"
+        default_set = f"{args.provider}/{args.default_to}"
+    else:
+        # --- server-reported defaults (best-effort; silent fallback) ---
+        info_name, info_context = None, None
+        if args.name is None or args.context is None:
+            base = resolve_base_url(config, args.provider, args.base_url)
+            prov_env = provider.get("env")
+            lookup_key = args.auth_key or os.environ.get(KEY_NAME)
+            if not lookup_key and prov_env:
+                lookup_key = os.environ.get(prov_env[0])
+            info_name, info_context = model_info(base, lookup_key, args.model_id)
 
-    # --- model ---
-    model_key = args.key or args.model_id.split("/")[-1]
-    model_name = args.name or info_name or model_key
-    entry = {"name": model_name, "modelID": args.model_id}
-    limit = {}
-    if args.context is not None:
-        limit["context"] = args.context
-    elif info_context is not None:
-        limit["context"] = info_context
-    if args.output is not None:
-        limit["output"] = args.output
-    if limit:
-        entry["limit"] = limit
-    if args.tools or args.vision:
-        entry["capabilities"] = {
-            "tools": bool(args.tools),
-            "input": ["text", *(["image"] if args.vision else [])],
-            "output": ["text"],
-        }
-    models = provider.setdefault("models", {})
-    if model_key in models and models[model_key] != entry:
-        print(f"note: replacing existing model '{args.provider}/{model_key}' "
-              f"(was: {json.dumps(models[model_key])})")
-    models[model_key] = entry
+        # --- model ---
+        model_key = args.key or args.model_id.split("/")[-1]
+        model_name = args.name or info_name or model_key
+        entry = {"name": model_name, "modelID": args.model_id}
+        limit = {}
+        if args.context is not None:
+            limit["context"] = args.context
+        elif info_context is not None:
+            limit["context"] = info_context
+        if args.output is not None:
+            limit["output"] = args.output
+        if limit:
+            entry["limit"] = limit
+        if args.tools or args.vision:
+            entry["capabilities"] = {
+                "tools": bool(args.tools),
+                "input": ["text", *(["image"] if args.vision else [])],
+                "output": ["text"],
+            }
+        models = provider.setdefault("models", {})
+        if model_key in models and models[model_key] != entry:
+            print(f"note: replacing existing model '{args.provider}/{model_key}' "
+                  f"(was: {json.dumps(models[model_key])})")
+        models[model_key] = entry
+        if args.make_default:
+            config["model"] = f"{args.provider}/{model_key}"
+            default_set = f"{args.provider}/{model_key}"
 
-    # --- agent ---
-    agent_id = args.agent
-    if not agent_id and args.sync:
-        agent_id = model_key
-        if agent_id not in (config.get("agents") or {}):
-            print(f"note: --sync without --agent — creating agent '{agent_id}' "
-                  f"(pass --agent to choose a different ID)")
-    if agent_id:
-        agents = config.setdefault("agents", {})
-        agent = agents.get(agent_id)
-        agent = dict(agent) if isinstance(agent, dict) else {}
-        agent["mode"] = args.agent_mode
-        agent["model"] = f"{args.provider}/{model_key}"
-        if args.agent_desc:
-            agent["description"] = args.agent_desc
-        elif "description" not in agent:
-            agent["description"] = model_name
-        if args.agent_system:
-            agent["system"] = args.agent_system
-        agents[agent_id] = agent
+        # --- agent ---
+        agent_id = args.agent
+        if not agent_id and args.sync:
+            agent_id = model_key
+            if agent_id not in (config.get("agents") or {}):
+                print(f"note: --sync without --agent — creating agent '{agent_id}' "
+                      f"(pass --agent to choose a different ID)")
+        if agent_id:
+            agents = config.setdefault("agents", {})
+            agent = agents.get(agent_id)
+            agent = dict(agent) if isinstance(agent, dict) else {}
+            agent["mode"] = args.agent_mode
+            agent["model"] = f"{args.provider}/{model_key}"
+            if args.agent_desc:
+                agent["description"] = args.agent_desc
+            elif "description" not in agent:
+                agent["description"] = model_name
+            if args.agent_system:
+                agent["system"] = args.agent_system
+            agents[agent_id] = agent
 
-    # --- default agent ---
-    if args.default_agent:
-        cur = config.get("default_agent")
-        if isinstance(cur, str) and "{env:" in cur:
-            warn(f"root default_agent is the placeholder {cur!r}; "
-                 f"replacing it with the literal '{args.default_agent}' "
-                 f"(sessions whose env var is set are unaffected)")
-        config["default_agent"] = args.default_agent
+        # --- default agent ---
+        if args.default_agent:
+            cur = config.get("default_agent")
+            if isinstance(cur, str) and "{env:" in cur:
+                warn(f"root default_agent is the placeholder {cur!r}; replacing it "
+                     f"with the literal '{args.default_agent}' — OPENCODE_AGENT will "
+                     f"no longer select the agent (Xcode per-registration selection "
+                     f"stops working)")
+            config["default_agent"] = args.default_agent
 
     # --- report / apply ---
     if config == original:
@@ -560,6 +707,8 @@ def main() -> None:
                     pass
                 raise
             print(f"updated: {config_path}")
+            if default_set:
+                print(f"set default model: {default_set}")
 
     if args.sync:
         if not SYNC_SCRIPT.is_file():
