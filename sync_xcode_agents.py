@@ -39,10 +39,17 @@ opencode.json that needs one should list it in its "env" field, e.g.
 
 Using in another project
 ------------------------
-Copy this script to <project>/.opencode/scripts/ (it finds
-.opencode/opencode.json relative to its own location, so no path setup
-needed). Make sure that project's opencode.json maps the agent to the env
-var — "default_agent": "{env:OPENCODE_AGENT}" — so the registration's
+Config discovery, first hit wins:
+
+  1. --config PATH
+  2. ./.opencode/opencode.json      (the project you run from)
+  3. <script dir>/../opencode.json  (the .opencode/scripts/ layout)
+
+If none exists, the script offers (in an interactive session) to create
+./.opencode/opencode.json with a default config. Copying the script into
+<project>/.opencode/scripts/ still works from any subdirectory. Make sure
+that project's opencode.json maps the agent to the env var —
+"default_agent": "{env:OPENCODE_AGENT}" — so the registration's
 OPENCODE_AGENT value actually selects the session's agent. Otherwise the
 entries still launch fine but sessions fall back to the configured
 default agent.
@@ -87,6 +94,16 @@ NAME_PREFIX = "OpenCode – "
 KEY_NAME = "LMSTUDIO_AUTH_KEY"
 ACP_ARG = "acp"
 
+# Minimal bootstrap config offered when no opencode.json is found (project
+# config location per https://opencode.ai/docs/config/). The default_agent
+# placeholder is what makes OPENCODE_AGENT registrations select the session's
+# agent — without it, registrations launch but fall back to the built-in agent.
+DEFAULT_CONFIG_TEMPLATE = """{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "{env:OPENCODE_AGENT}"
+}
+"""
+
 
 def warn(msg: str) -> None:
     print(f"  ! {msg}", file=sys.stderr)
@@ -95,6 +112,58 @@ def warn(msg: str) -> None:
 def die(msg: str, code: int = 1) -> None:
     print(f"error: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def resolve_config_path(cli_path, dry_run: bool = False) -> Path:
+    """Find the config to use, first hit wins:
+      1. --config PATH (explicit)
+      2. ./.opencode/opencode.json (the project you are running in)
+      3. <script dir>/../opencode.json (the .opencode/scripts/ layout)
+    If none exists, offer to create a default in the current project
+    (interactive sessions only; --dry-run and non-TTY die with instructions)."""
+    if cli_path:
+        p = Path(cli_path).expanduser().resolve()
+        if not p.is_file():
+            die(f"config not found: {p}")
+        return p
+    candidates = [
+        Path.cwd() / ".opencode" / "opencode.json",
+        Path(__file__).resolve().parent.parent / "opencode.json",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p.resolve()
+    looked = "config not found (looked in):\n" + "\n".join(f"  - {p}" for p in candidates)
+    target = candidates[0]
+    howto = ("create it (or pass --config PATH), e.g.:\n"
+             + DEFAULT_CONFIG_TEMPLATE.rstrip())
+    if dry_run:
+        die(f"{looked}\n--dry-run writes nothing; {howto}")
+    if not sys.stdin.isatty():
+        die(f"{looked}\nnon-interactive session; {howto}")
+    print(looked)
+    try:
+        answer = input(f"Create {target} with this default config? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        die(f"no config; {howto}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(DEFAULT_CONFIG_TEMPLATE)
+    print(f"created: {target}")
+    me = Path(__file__).resolve()
+    sibling = me.parent / "add_model.py"
+    print(
+        "\nNext steps (from this project):\n"
+        "  1. add models/agents with add_model.py (same directory), e.g.\n"
+        f"       python3 {sibling} --provider myserver --baseURL http://server.com:1234/v1 --list-models\n"
+        f"       python3 {sibling} --provider myserver --create-provider --baseURL http://server.com:1234/v1 \\\n"
+        '           --modelID "meta/llama-40b" --name "Llama 40B (myserver)" --agent myserver\n'
+        "  2. then register them in Xcode:\n"
+        f"       python3 {me} --dry-run"
+    )
+    return target.resolve()
 
 
 def default_acp_dir() -> Path:
@@ -171,9 +240,10 @@ def main() -> None:
     )
     ap.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent / "opencode.json"),
+        default=None,
         metavar="PATH",
-        help="path to opencode.json (default: <project>/.opencode/opencode.json)",
+        help="path to opencode.json (default: ./.opencode/opencode.json, then "
+             "<script dir>/../opencode.json; offers to create a default if missing)",
     )
     ap.add_argument(
         "--acp-dir",
@@ -216,14 +286,13 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    config_path = Path(args.config).expanduser().resolve()
-    if not config_path.is_file():
-        die(f"config not found: {config_path}")
+    config_path = resolve_config_path(args.config, dry_run=args.dry_run)
     with open(config_path) as f:
         config = json.load(f)
     agents = config.get("agents") or {}
     if not agents:
-        die(f"no 'agents' block in {config_path}")
+        die(f"no 'agents' block in {config_path} — nothing to register yet "
+            "(add models/agents first, e.g. with add_model.py)")
 
     acp_dir = Path(args.acp_dir).expanduser()
     if not acp_dir.is_dir():

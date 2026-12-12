@@ -56,9 +56,21 @@ rely on.
                                                                     → Intelligence.
 ```
 
-Both scripts are self-contained: each resolves its default config path
-relative to its own location (`<script dir>/../opencode.json`), so they are
-portable to any project by copying them into `<project>/.opencode/scripts/`.
+Both scripts are self-contained and portable to any project by copying them
+into `<project>/.opencode/scripts/`. Config discovery (first hit wins):
+
+1. `--config PATH` (explicit)
+2. `./.opencode/opencode.json` — the project the script is run from
+3. `<script dir>/../opencode.json` — the `.opencode/scripts/` layout
+
+If none exists, an interactive session is offered the choice to create
+`./.opencode/opencode.json` with a minimal default (`$schema` +
+`default_agent: "{env:OPENCODE_AGENT}"`, per the project-config location at
+https://opencode.ai/docs/config/); after creating it, the script prints
+example next-step commands (list models / create provider+model+agent —
+for `sync_xcode_agents.py`, then rerunning it). `--dry-run` never creates
+it; non-interactive sessions die (exit 1) listing the paths tried and the
+template to create manually.
 
 ## 3. Data contracts
 
@@ -68,7 +80,7 @@ Fields the scripts read/write:
 
 | Field | Shape | Used by |
 |---|---|---|
-| `model` | `"provider/key"` | root default (not modified by either script except `--default-agent` sibling) |
+| `model` | `"provider/key"` | root default model; set by `add_model.py --make-default` / `--default-to` |
 | `default_agent` | `"{env:OPENCODE_AGENT}"` | required for the per-registration lever to work; `add_model --default-agent` can replace it |
 | `providers.<id>.name` | string | display name |
 | `providers.<id>.env` | `["VAR_NAME", ...]` | names of env vars the provider needs (auth keys live in the *process env*, never in this file) |
@@ -123,7 +135,7 @@ Both are skippable with `--no-backup`.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config PATH` | `<script dir>/../opencode.json` | OpenCode config to read |
+| `--config PATH` | discovery order (§2): `./.opencode/opencode.json`, then `<script dir>/../opencode.json`; offers to create a default if missing | OpenCode config to read |
 | `--acp-dir PATH` | `~/Library/Developer/Xcode/CodingAssistant/ACP` | registration store to maintain |
 | `--agent PATH` (alias `--bin`) | `/opt/homebrew/bin/opencode` | binary path registered with Xcode |
 | `--dry-run` | off | print the plan only; write nothing (works while Xcode runs) |
@@ -135,7 +147,9 @@ Both are skippable with `--no-backup`.
 
 ### 4.2 Behavior (algorithm)
 
-1. Load config (die 1 if missing or without an `agents` block).
+1. Resolve the config (§2 discovery; interactive offer to create a default
+   when missing — except under `--dry-run` or non-interactively, where it
+   dies 1). Die 1 if the config has no `agents` block.
 2. Load the ACP dir (die 1 if it does not exist — the user must add one agent
    in Xcode → Settings → Intelligence first, or pass `--acp-dir`).
 3. Scan `*.plist`; keep only OpenCode registrations (3.2).
@@ -224,14 +238,14 @@ not parse it for control flow (use exit codes; §7.2).
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config PATH` | `<script dir>/../opencode.json` | config to edit |
+| `--config PATH` | discovery order (§2): `./.opencode/opencode.json`, then `<script dir>/../opencode.json`; offers to create a default if missing | config to edit |
 | `--provider ID` | **required** | provider id (e.g. `lmstudio`, or a custom id) |
-| `--create-provider [ID]` | — | create the provider; bare form uses `--provider`'s id |
+| `--create-provider [ID]` | — | create the provider; bare form uses `--provider`'s id. Built-in ids get a models-only extension block unless `--force` (§5.2 step 3) |
 | `--baseURL URL` | `http://127.0.0.1:1234/v1` | for new providers |
 | `--package PKG` | `@opencode/ai/providers/openai-compatible` | provider package for new providers |
 | `--env VAR` | `LMSTUDIO_AUTH_KEY` | auth env var name for a new provider; `""` = keyless |
 | `--provider-name NAME` | — | display name for a new provider |
-| `--modelID MODELID` | required (unless `--list-models`) | provider-side model identifier (full variant, e.g. `qwen/qwen4-35b-a3b@q4_k_m`) |
+| `--modelID MODELID` | required (unless `--list-models` or `--default-to`) | provider-side model identifier (full variant, e.g. `qwen/qwen4-35b-a3b@q4_k_m`) |
 | `--key KEY` | last segment of `--modelID` | config key under `models` |
 | `--name NAME` | model's name from the server (best-effort), else the key | display name |
 | `--context N` / `--output N` | context: server-reported (best-effort) | `limit` values |
@@ -241,6 +255,8 @@ not parse it for control flow (use exit codes; §7.2).
 | `--agent-mode MODE` | `all` | agent mode |
 | `--agent-system TEXT` | — | agent system prompt |
 | `--default-agent ID` | — | set root `default_agent` (warns when replacing an `{env:…}` placeholder) |
+| `--make-default` | off | make the model added/updated by this command the root `model` (`"<provider>/<key>"`) |
+| `--default-to KEY` | — | standalone: set root `model` to existing config key `KEY` (`"<provider>/KEY"`); `--modelID` not required; mutually exclusive with `--make-default`/`--agent`/`--default-agent` |
 | `--LMSTUDIO_AUTH_KEY KEY` | — | key value for `--list-models` and forwarded to `--sync`; **never written to the config** |
 | `--list-models` | off | list the provider's models, then exit (read-only) |
 | `--dry-run` | off | print a unified diff; write nothing (applies to `--sync` too) |
@@ -251,8 +267,8 @@ not parse it for control flow (use exit codes; §7.2).
 
 ### 5.2 Behavior
 
-1. Load the config as **strict JSON** (die 1 otherwise — `.jsonc` is refused
-   with an explanatory error).
+1. Resolve the config (§2 discovery). Load as **strict JSON** (die 1
+   otherwise — `.jsonc` is refused with an explanatory error).
 2. `--list-models` (read-only path, exits before any mutation):
    - `GET {baseURL}/models` (OpenAI-compatible; Bearer key when available).
      HTTP 401 → die 1 with a hint (local LM Studio: the built-in provider uses
@@ -262,21 +278,44 @@ not parse it for control flow (use exit codes; §7.2).
      (same host, `/v1` stripped). When available, prints one block per model
      with every quant **variant as a full `modelID`**, `*` on the selected
      variant, plus display name, params, `ctx=`, and `tools`/`vision`
-     capabilities. When the endpoint is absent (non-LM-Studio servers), the
-     plain table `modelID  max_context  name` is printed instead.
+     capabilities. The API reports `format` per model only (it mirrors the
+     selected variant), so a uniform model gets one `[mlx]`/`[gguf]` tag in
+     its header (omitted when the API reports none); when a model's variants
+     span formats (e.g. Qwen4 with both GGUF `@q4_k_m` and MLX `@4bit`
+     variants), the header carries no tag and each variant line is tagged
+     instead, classified from its quant suffix (heuristic: `q*`/`iq*` = GGUF,
+     `*bit`/`fp*`/`nvfp*` = MLX; unknown suffixes stay untagged). Rows the
+     private API doesn't cover (e.g. LM Studio draft models, which have no
+     variant entry) are appended below the blocks as plain-table leftovers —
+     a single unmatched row no longer discards the whole enriched listing.
+     The plain table `modelID  max_context  name` is printed instead only when
+     the endpoint is absent (non-LM-Studio servers) or no row matches.
    - For providers whose config lists `env`, a key is **required**: if none is
      available (`--LMSTUDIO_AUTH_KEY` → shell env) the script dies 1:
      `error: an auth key is required for …`.
 3. Provider resolution: missing provider → die 1 suggesting
-   `--create-provider`. Built-in id guard: the set is `{"lmstudio"}` —
-   `--force` required to touch it. Existing provider + `--create-provider`
-   without `--force` → die 1. New provider with non-empty `--env` and no key
-   available → die 1 (require_key, as in 2).
+   `--create-provider`. `--create-provider` on a **built-in id** (the set is
+   `{"lmstudio"}`) that is absent from the config creates a minimal
+   models-only extension block (`{"models": {}}` — no `package`/`baseURL`/
+   `env`; OpenCode merges config models into the built-in provider, keeping
+   its auth store and model discovery; provider-level flags are ignored,
+   with a `note:` line printed). Existing built-in + `--create-provider`
+   without `--force` → die 1; with `--force` (absent or existing) → the full
+   generic block, which shadows the built-in (auth switches to the provider
+   `env` var). Custom ids are unchanged: absent → full generic block (die 1
+   when `--env` is non-empty and no key is available, require_key as in 2);
+   existing + `--create-provider` without `--force` → die 1.
+   `--default-to KEY` (standalone; mutually exclusive with `--make-default`,
+   `--agent`, `--default-agent`): validate KEY exists under the provider's
+   `models` (die 1 listing the available keys otherwise), set root `model`
+   to `<provider>/KEY`, and skip the model/agent steps entirely.
 4. Model entry: key = `--key` or last `--modelID` segment; name = `--name`,
    else the server's display name (best-effort, §5.2/5; quant suffix appended
    when the model has multiple variants), else the key; `limit.context` =
    `--context` or the server-reported context (best-effort). Replacing a
    differing existing entry prints a `note: replacing existing model …` line.
+   With `--make-default`, the root `model` is set to `<provider>/<key>` after
+   the entry is written.
 5. Agent: `--agent` (or, with `--sync` and no `--agent`, the model key — a
    `note:` line is printed the first time one is auto-created). Sets
    `mode`, `model: "<provider>/<key>"`, and `description` (only when absent
@@ -310,8 +349,10 @@ not parse it for control flow (use exit codes; §7.2).
 
 - No machine names, IPs, or project-specific identifiers in code, help text,
   or examples (use `myserver`, `http://server.com:1234/v1`).
-- All paths overridable via flags; defaults resolve relative to the script
-  location or the user's home — never the invoking cwd.
+- All paths overridable via flags. Config discovery consults the invoking
+  cwd first (`./.opencode/opencode.json`), then the script location (§2);
+  all other defaults resolve relative to the script location or the user's
+  home.
 - Python standard library only.
 - Single auth key name: `LMSTUDIO_AUTH_KEY`. No legacy/alternate key names.
 - Works against any OpenAI-compatible `/v1` server; LM Studio's private API
@@ -327,8 +368,9 @@ Process / subprocess:
 ```
 
 - Resolve the scripts from the project's `.opencode/scripts/` (or bundle copies).
-- The scripts are cwd-independent; no environment is required for basic
-  operation.
+- The scripts consult the invoking cwd only for config discovery (§2); no
+  environment is required for basic operation. Non-interactive callers
+  should pass `--config` explicitly.
 - Capture stdout+stderr and surface it in a log view; it is safe to display
   verbatim except for the `running: <cmd>` line when a CLI key is in use (§7.3).
 
@@ -410,3 +452,8 @@ Process / subprocess:
    (OpenAI shape) must yield the plain `--list-models` table and default
    names/limits from the key segment.
 7. `grep -riE 'machine-name|IP'` over the scripts returns nothing.
+8. Config discovery: from a project with `.opencode/opencode.json` and no
+   `--config` → found; from a directory without one → non-TTY dies 1
+   listing the paths tried, TTY offers to create the default (`y` creates
+   it; `--dry-run` never creates); `--config` overrides; the
+   `<script dir>/../opencode.json` fallback still works from subdirectories.

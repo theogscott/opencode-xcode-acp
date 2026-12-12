@@ -59,10 +59,13 @@ prose.
 
 ## Gotchas
 
-- **Config path default is relative to the script's location**
-  (`<script_dir>/../opencode.json`). In this repo the scripts sit at the
-  root, so the default points outside the repo — always pass `--config` when
-  testing here.
+- **Config discovery order** (both scripts): `--config` →
+  `./.opencode/opencode.json` (the cwd project) →
+  `<script_dir>/../opencode.json` (the `.opencode/scripts/` layout). If
+  nothing is found, an interactive run offers to create a default config
+  (`$schema` + `default_agent` placeholder); `--dry-run` and non-TTY runs
+  die with instructions instead of creating anything. When testing from
+  this repo's root, stand in a test-project directory or pass `--config`.
 - **The real target is the user's machine**: sync writes plists under
   `~/Library/Developer/Xcode/CodingAssistant/ACP/` (private, undocumented
   Apple API; may change between Xcode releases). During development never
